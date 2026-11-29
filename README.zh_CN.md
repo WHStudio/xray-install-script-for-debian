@@ -5,7 +5,7 @@
 | 入站 | 协议 | 默认端口 |
 |---|---|---|
 | `vless-reality` | VLESS + REALITY + `xtls-rprx-vision`，`decryption: none`（不叠加 Encryption） | 443 |
-| `vless-enc` | VLESS Encryption `mlkem768x25519plus`（外观 native / xorpub / random 可选，默认 random；0-RTT；单个 ML-KEM-768 密钥）+ `xtls-rprx-vision`，`security: none` | 4000–9999 随机（避开已占用端口） |
+| `vless-enc` | VLESS Encryption `mlkem768x25519plus`（外观 native / xorpub / random 可选，默认 random；0-RTT；单个 ML-KEM-768 密钥）；`flow` 默认为 `xtls-rprx-vision`，可关闭；`security: none` | 4000–9999 随机（避开已占用端口） |
 
 本项目是作者本人 mihomo 一键脚本 [WHStudio/mihomo-install-script-for-debian](https://github.com/WHStudio/mihomo-install-script-for-debian) 的 Xray-core 对应版本：交互界面与流程沿用 mihomo 版，代码针对 Xray-core 重写。
 
@@ -56,6 +56,7 @@ bash install.sh [install|update|reconfigure|info|uninstall] [--purge] [-y]
 | `DETECT_PUBLIC_IP` | 设为 1 时，若 `SERVER_ADDRESS` 为空，就请求 api.ipify.org 探测公网 IP | 1 |
 | `LISTEN_ADDR` | 监听地址 | 所有地址 |
 | `ENC_MODE` | Encryption 外观：`native` / `xorpub` / `random`，取舍见下方「Encryption 外观选择」 | 沿用已有，否则 `random` |
+| `ENC_FLOW` | 仅 Encryption 入站的 `flow`：`xtls-rprx-vision`（或 `vision`）开启 Vision；`none` 不开启（不写入 `flow` 字段，等同官方文档的「无 flow 或空字符串」）。REALITY 入站仍固定为 Vision。两端必须一致 | 沿用已有（已是合法 Encryption 配置时），否则 `xtls-rprx-vision` |
 | `DOMAIN_STRATEGY` | direct 出站（freedom）的 `streamSettings.sockopt.domainStrategy`：`AsIs` / `UseIPv4v6` / `UseIPv6v4` / `UseIPv4` / `UseIPv6` / `ForceIPv4v6` / `ForceIPv6v4` / `ForceIPv4` / `ForceIPv6`（大小写不敏感，其他值报错），见下方「出站 DNS 解析策略」 | 沿用已有，否则 `UseIPv4v6` |
 | `BLOCK_BT` | 是否屏蔽 BitTorrent（会开启 sniffing，`routeOnly`） | 沿用已有，否则 1 |
 | `ACCESS_LOG` | 1 = 访问日志写入 journal，0 = 关闭 | 沿用已有，否则 0 |
@@ -95,11 +96,12 @@ bash install.sh [install|update|reconfigure|info|uninstall] [--purge] [-y]
   - `600s`：服务端签发 600 秒 0-RTT ticket（`xray vlessenc` 的默认值）。保留默认 padding。
   - 沿用密钥时，客户端串由 `xray mlkem768 -i` 重新推导。密钥与外观无关：沿用密钥但换外观时只替换外观段，seed 不变，脚本会提示客户端需更新 encryption 字段。
 
-- **从旧版本升级**（用 1.3.0 执行 `reconfigure` 或 `install`，沿用密钥）：
+- **从旧版本升级**（用 1.4.0 执行 `reconfigure` 或 `install`，沿用密钥）：
+  - 1.3.0：密钥、外观、已有 `flow`（默认 Vision）不变。可用 `ENC_FLOW=none` 关闭 Encryption 入站的 flow，此时客户端必须去掉 `flow` 字段。
   - 1.2.0：密钥、外观（random）不变；direct 出站新增 `streamSettings.sockopt.domainStrategy`（默认 `UseIPv4v6`）。客户端无需更新。
   - 早期 1.3.0 测试版写在已弃用的 `settings.domainStrategy`：重新配置时读取原值并迁移到 `sockopt`，并给出提示。
   - 重新配置时默认沿用现有设置：部署模式、REALITY target/serverNames、BitTorrent 屏蔽、访问日志、nftables 连接上限、监听地址、客户端用的服务器地址（取自现有 client-mihomo.yaml）。非交互 `reconfigure` 不再要求重新传 `REALITY_TARGET`。
-  - 1.0.0（native、单个 ML-KEM-768 seed、Vision）：现已是合法的 1.3.0 配置，沿用 native 外观与密钥，客户端无需更新。
+  - 1.0.0（native、单个 ML-KEM-768 seed、Vision）：现已是合法的 1.4.0 配置，沿用 native 外观、Vision 与密钥，客户端无需更新。
   - 1.1.0（random，X25519 + ML-KEM 双密钥，REALITY 也叠加 Encryption）会自动转换：
     - Encryption 入站：重新生成密钥（外观默认 random，可用 `ENC_MODE` 指定），加上 Vision。UUID 和端口保留。
     - REALITY 入站：去掉 decryption，改为 `none`。UUID、密钥和 shortId 保留。
@@ -109,9 +111,9 @@ bash install.sh [install|update|reconfigure|info|uninstall] [--purge] [-y]
   - 密钥用 `xray x25519` 生成；shortId 是随机 8 字节（16 个十六进制字符，保证至少含一个字母，YAML 中不会被当成数字）。
   - target 和 serverNames 由用户选择，可以选择用 openssl 检查 target。
   - 用户 `flow: xtls-rprx-vision`，`decryption: none`。作者的建议是 REALITY 与 Encryption 二选一，不叠加。
-- **Encryption 入站**：用户 `flow: xtls-rprx-vision`，客户端必须同样带 flow（Xray 会拒绝 flow 不一致的请求，inbound.go:583-585）。
-  - Vision 提供长度填充；内层是 TLS 1.3 时，会切换为直接复制。
-  - native/xorpub 下服务端可 splice；random 下不会 splice（proxy.go:690-712，XorConn 不穿透），但记录头仍被 XOR，外层看不到 `17 03 03`。
+- **Encryption 入站**：`flow` 默认为 `xtls-rprx-vision`，也可用 `ENC_FLOW=none` 关闭（不写入该字段）。取值依据 [VLESS 入站文档](https://xtls.github.io/config/inbounds/vless.html)：无 `flow` 或空字符串为普通代理；`xtls-rprx-vision` 为 XTLS Vision。不要把非空的 `flow` 写在 inbound `settings` 级，否则会成为默认值，之后无法将 `users.flow` 设为空以关闭。客户端必须与服务端一致（Xray 会拒绝 flow 不一致的请求，inbound.go:583-585）。
+  - 开启 Vision 时提供长度填充；内层是 TLS 1.3 时，会切换为直接复制。
+  - 开启 Vision 且外观为 native/xorpub 时服务端可 splice；random 下不会 splice（proxy.go:690-712，XorConn 不穿透），但记录头仍被 XOR，外层看不到 `17 03 03`。
   - 直接复制阶段，内层 TLS 记录的密文正文按原样传输（random 只 XOR 记录头），所以内层记录的长度分布可见。内层 ClientHello/SNI 在切换前已加密，不会暴露。
 - **屏蔽私有地址**：
   - routing 中设置 `geoip:private → blackhole`。
@@ -139,6 +141,17 @@ bash install.sh [install|update|reconfigure|info|uninstall] [--purge] [-y]
 | `native` | 配合 Vision 服务端可 splice（零拷贝，性能最好）；作者推荐 native/xorpub + Vision（"最佳性能是 native/xorpub + XTLS ReadV/Splice"） | 数据记录头为 TLS 1.3 应用数据头 `17 03 03 len`，tshark/Wireshark 会标为 TLS Application Data（但没有握手、SNI、JA3）；握手中的公钥字节未隐藏 |
 | `xorpub` | 同 native（可 splice，作者推荐），另对握手中的 X25519 公钥 / ML-KEM 密文做 XOR，隐藏其特征 | 数据记录头仍为 `17 03 03`，同样会被标为 TLS Application Data（无握手/SNI/JA3） |
 | `random` | 记录头也做 XOR，整条流量呈全随机外观，抓包无 TLS 特征（本项目回环抓包已验证） | 不能 splice（inbound.go:563-565、proxy.go:690-712），性能低于 native/xorpub；PR #5067 正文称 GFW 已将全随机外观列入黑名单——这是作者的判断，**未核实** |
+
+### Encryption 的 flow 选择（`ENC_FLOW`）
+
+仅影响 `vless-enc` 入站；REALITY 入站仍固定为 `xtls-rprx-vision`。安装/重新配置时会询问，默认在新装时开启 Vision，重新配置已有合法 Encryption 配置时沿用现有设置。
+
+| 取值 | 写入配置 | 说明 |
+|---|---|---|
+| `xtls-rprx-vision`（或 `vision`） | 用户对象 `flow: xtls-rprx-vision` | 默认。官方文档中的 XTLS Vision；内层握手填充，native/xorpub 可 splice |
+| `none` | 不写入 `flow` 字段 | 等同官方文档的「无 flow 或空字符串」。客户端 YAML 和分享链接也不带 `flow` |
+
+服务端与客户端必须同时开启或同时关闭。关闭后不再走 Vision 的填充与直连复制。
 
 ### 出站 DNS 解析策略（`DOMAIN_STRATEGY`）
 
@@ -192,9 +205,9 @@ bash install.sh [install|update|reconfigure|info|uninstall] [--purge] [-y]
       skip-cert-verify: false
       client-fingerprint: chrome
   ```
-  只部署一种入站时只输出对应节点。文件不再带注释头。
+  只部署一种入站时只输出对应节点。`ENC_FLOW=none` 时 Encryption 节点省略 `flow` 字段。文件不再带注释头。
 - **`vless://` 分享链接**：
-  - Encryption 链接为 `encryption=mlkem768x25519plus.<外观>.0rtt.…&flow=xtls-rprx-vision&security=none`（默认 random）。
+  - Encryption 链接默认为 `encryption=mlkem768x25519plus.<外观>.0rtt.…&flow=xtls-rprx-vision&security=none`（默认 random）。`ENC_FLOW=none` 时省略 `&flow=…`。
   - REALITY 链接为 `encryption=none&flow=xtls-rprx-vision`，`fp=chrome`（随 `CLIENT_FP`）。
   - IPv6 地址会自动加方括号。
 
