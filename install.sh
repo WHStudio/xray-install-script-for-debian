@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Xray-core 服务端一键部署脚本（Debian 13）
-# VLESS + REALITY + Vision  /  VLESS Encryption + Vision (mlkem768x25519plus, 0-RTT)
+# VLESS + REALITY + Vision  /  VLESS Encryption (mlkem768x25519plus, 0-RTT；flow 可选)
 # REALITY 入站 decryption=none（按作者建议，REALITY 与 Encryption 二选一，不叠加）；
-# 独立 Encryption 入站：native/xorpub/random 外观（默认 random）、600s 0-RTT ticket、单个 ML-KEM-768 密钥、flow=xtls-rprx-vision
+# 独立 Encryption 入站：native/xorpub/random 外观（默认 random）、600s 0-RTT ticket、单个 ML-KEM-768 密钥；
+# flow 可选 xtls-rprx-vision（默认）或不开启（不写入 flow 字段）
 # direct 出站 freedom domainStrategy 可选（默认 UseIPv4v6）
 #
 # 交互界面与流程参考 WHStudio/mihomo-install-script-for-debian（mihomo 版），
@@ -10,7 +11,7 @@
 
 set -Eeuo pipefail
 
-readonly SCRIPT_VERSION="1.3.0"
+readonly SCRIPT_VERSION="1.4.0"
 
 # ── 可通过环境变量覆盖的参数 ────────────────────────────────────────────────
 XRAY_ACTION="${XRAY_ACTION:-}"            # install | update | reconfigure | info | uninstall
@@ -29,6 +30,7 @@ DETECT_PUBLIC_IP="${DETECT_PUBLIC_IP:-1}" # 1 = SERVER_ADDRESS 为空时请求 a
 LISTEN_ADDR="${LISTEN_ADDR:-}"            # 留空 = 监听所有地址
 BLOCK_BT="${BLOCK_BT:-}"                  # 1/0：屏蔽 BitTorrent（默认 1）
 ENC_MODE="${ENC_MODE:-}"                  # native | xorpub | random：Encryption 外观；留空 = 沿用已有，否则 random
+ENC_FLOW="${ENC_FLOW:-}"                  # xtls-rprx-vision | none：仅 Encryption 入站的 flow；留空 = 沿用已有，否则 vision
 DOMAIN_STRATEGY="${DOMAIN_STRATEGY:-}"    # direct 出站 sockopt.domainStrategy；留空 = 沿用已有，否则 UseIPv4v6
 ACCESS_LOG="${ACCESS_LOG:-}"              # 1/0：访问日志写入 journal；留空 = 沿用已有，否则 0（保护隐私）
 NFT_CONNLIMIT="${NFT_CONNLIMIT:-}"        # 每 IP 并发连接上限；0 = 不启用；留空 = 沿用已有，否则不启用
@@ -516,7 +518,7 @@ choose_mode() {
     local m1="" m2="" m3=""; printf -v "m${dn}" '%s' "[默认] "
     menu_item "1" "两者都部署" "${m1}REALITY 直连 + Encryption 备用/中转"
     menu_item "2" "仅 VLESS + REALITY + Vision" "${m2% }"
-    menu_item "3" "仅 VLESS Encryption (0-RTT + Vision)" "${m3% }"
+    menu_item "3" "仅 VLESS Encryption (0-RTT，flow 可选)" "${m3% }"
     printf '\n' >&2
     while true; do
       ask "请输入选项 [1-3]" "${dn}"
@@ -699,7 +701,7 @@ configure_enc() {
   section "VLESS Encryption (mlkem768x25519plus, 0-RTT)"
   local def_mode="${OLD_E_MODE:-random}" n
   if [[ -z "${ENC_MODE}" && "${INTERACTIVE}" -eq 1 ]]; then
-    info "选择 Encryption 流量外观（两端必须一致；均为单个 ML-KEM-768 密钥 + Vision）："
+    info "选择 Encryption 流量外观（两端必须一致；均为单个 ML-KEM-768 密钥）："
     enc_mode_menu
     case "${def_mode}" in native) n=1 ;; xorpub) n=2 ;; *) n=3 ;; esac
     while true; do
@@ -715,6 +717,40 @@ configure_enc() {
   ENC_MODE="${ENC_MODE:-${def_mode}}"
   [[ "${ENC_MODE}" =~ ^(native|xorpub|random)$ ]] || die "ENC_MODE 只能是 native / xorpub / random"
   ok "Encryption 外观：${ENC_MODE}"
+
+  # 默认：新装或升级非合法 Encryption 配置时用 Vision；已是合法配置则沿用现有 flow（含未开启）
+  local def_flow="${VISION_FLOW}" n_flow
+  if [[ -n "${OLD_E_DEC}" && "${OLD_E_DEC}" =~ ${ENC_DEC_RE} ]]; then
+    def_flow="${OLD_E_FLOW}"
+  fi
+  if [[ -z "${ENC_FLOW}" && "${INTERACTIVE}" -eq 1 ]]; then
+    info "选择 Encryption 入站的 flow（仅 vless-enc；REALITY 仍固定为 Vision；两端必须一致）："
+    printf '\n' >&2
+    menu_item "1" "xtls-rprx-vision" "使用 XTLS Vision（内层握手填充；native/xorpub 可 splice）"
+    menu_item "2" "不开启" "不写入 flow 字段（官方文档：无 flow 或空字符串）"
+    printf '\n' >&2
+    if [[ "${def_flow}" == "${VISION_FLOW}" ]]; then n_flow=1; else n_flow=2; fi
+    while true; do
+      ask "请输入选项 [1-2]" "${n_flow}"
+      case "${REPLY}" in
+        1|xtls-rprx-vision|vision) ENC_FLOW="${VISION_FLOW}"; break ;;
+        2|none|off|no) ENC_FLOW=none; break ;;
+        *) warn "选项无效，请重新输入" ;;
+      esac
+    done
+  fi
+  if [[ -z "${ENC_FLOW}" ]]; then
+    E_FLOW="${def_flow}"
+  else
+    E_FLOW="$(canon_enc_flow "${ENC_FLOW}")" || die "ENC_FLOW 只能是 xtls-rprx-vision（或 vision）/ none"
+  fi
+  if [[ -n "${E_FLOW}" ]]; then
+    [[ "${E_FLOW}" == "${VISION_FLOW}" ]] || die "Encryption flow 只能是 ${VISION_FLOW} 或不开启"
+    ok "Encryption flow：${E_FLOW}"
+  else
+    ok "Encryption flow：未开启（不写入 flow 字段）"
+  fi
+
   local def_port
   if [[ "${KEEP}" -eq 1 && -n "${OLD_E_PORT}" ]]; then def_port="${OLD_E_PORT}"; else def_port="$(random_port "${R_PORT:-}")"; fi
   [[ "${def_port}" != "${R_PORT:-}" ]] || def_port="$(random_port "${R_PORT:-}")"
@@ -740,19 +776,35 @@ enc_keys() {
     if [[ "${OLD_E_MODE}" != "${ENC_MODE}" ]]; then
       warn "Encryption 外观 ${OLD_E_MODE} → ${ENC_MODE}：所有客户端的 ${NAME_ENC} 节点都必须更新 encryption 字段（密钥不变）"
     fi
-    [[ "${OLD_E_FLOW}" == "${VISION_FLOW}" ]] || warn "Encryption 入站新增 flow=${VISION_FLOW}：客户端需要更新"
+    if [[ "${OLD_E_FLOW}" != "${E_FLOW}" ]]; then
+      if [[ "${E_FLOW}" == "${VISION_FLOW}" ]]; then
+        warn "Encryption 入站新增 flow=${VISION_FLOW}：客户端需要更新"
+      elif [[ -z "${E_FLOW}" ]]; then
+        warn "Encryption 入站已关闭 flow：客户端需要去掉 flow 字段（两端必须一致）"
+      fi
+    fi
   else
     gen_enc_pair
     E_DEC="${GEN_DEC}"; E_ENC="${GEN_ENC}"
     ok "已生成 VLESS Encryption 密钥（单个 ML-KEM-768，${ENC_MODE} / 0-RTT）"
     if [[ "${KEEP}" -eq 1 && -n "${OLD_E_DEC}" ]]; then
-      warn "旧版（1.1.0）Encryption 配置已升级为 ${ENC_MODE} + 单个 ML-KEM-768 + Vision，密钥已重新生成："
+      local flow_note=""
+      [[ -z "${E_FLOW}" ]] || flow_note=" + Vision"
+      warn "旧版（1.1.0）Encryption 配置已升级为 ${ENC_MODE} + 单个 ML-KEM-768${flow_note}，密钥已重新生成："
       warn "  所有客户端的 ${NAME_ENC} 节点都必须更新（UUID 与端口不变）"
     fi
   fi
-  E_FLOW="${VISION_FLOW}"
   [[ "${E_UUID}" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || die "UUID 无效"
   [[ "${E_ENC}" =~ ${ENC_ENC_RE} ]] || die "encryption 解析失败"
+}
+
+# ENC_FLOW 用户输入 -> 配置值：xtls-rprx-vision，或空字符串（不写入 flow）
+canon_enc_flow() {
+  case "${1,,}" in
+    xtls-rprx-vision|vision) printf '%s\n' "${VISION_FLOW}" ;;
+    none|off|no) printf '\n' ;;
+    *) return 1 ;;
+  esac
 }
 
 # 规范化 domainStrategy（大小写不敏感）-> 标准写法；无效返回 1
@@ -865,13 +917,15 @@ build_config() {
       } + (if $sniff then { sniffing: $sniff } else {} end)]')"
   fi
   if [[ "${DO_ENC}" -eq 1 ]]; then
-    # flow=xtls-rprx-vision：Vision 填充 + 内层 TLS 直连复制；native/xorpub 可 splice，
+    # E_FLOW 为空时不写入 flow（官方文档：无 flow 或空字符串 = 不使用 XTLS Vision）。
+    # 不要把 flow 写在 settings 级：该值非空时会成为默认值，之后无法将 users.flow 设为空以关闭。
+    # 开启 Vision 时：填充 + 内层 TLS 直连复制；native/xorpub 可 splice，
     # random 不会 splice（inbound.go:563-565），但整条流量（含 5 字节记录头）全随机，无 TLS 特征
     inbounds="$(jq -n --argjson acc "${inbounds}" --arg tag "${TAG_ENC}" --argjson port "${E_PORT}" \
       --arg id "${E_UUID}" --arg dec "${E_DEC}" --arg flow "${E_FLOW}" --argjson sniff "${sniff}" '
       $acc + [{
         tag: $tag, port: $port, protocol: "vless",
-        settings: { clients: [{ id: $id, flow: $flow }], decryption: $dec },
+        settings: { clients: [{ id: $id } + if $flow == "" then {} else {flow: $flow} end], decryption: $dec },
         streamSettings: { network: "raw", security: "none" }
       } + (if $sniff then { sniffing: $sniff } else {} end)]')"
   fi
@@ -1113,7 +1167,7 @@ write_client_files() {
     port: ${E_PORT}
     udp: true
     uuid: ${E_UUID}"
-    # 新配置总是 flow=xtls-rprx-vision；仅 1.1.0 旧配置（未 reconfigure）的 info 显示不带 flow
+    # 仅当 E_FLOW 非空时写入 flow（默认 xtls-rprx-vision；ENC_FLOW=none 时省略）
     [[ -z "${E_FLOW:-}" ]] || yaml+="
     flow: ${E_FLOW}"
     yaml+="
@@ -1166,6 +1220,13 @@ print_client_info() {
   info "服务器地址：${C_BOLD}${SERVER_ADDRESS}${C_RESET}"
   info "服务端出站 domainStrategy：${DOMAIN_STRATEGY:-AsIs（未设置）}"
   [[ "${DO_ENC}" -eq 1 && -n "${ENC_MODE:-}" ]] && info "Encryption 外观：${ENC_MODE}（客户端 encryption 字段需一致）"
+  if [[ "${DO_ENC}" -eq 1 ]]; then
+    if [[ -n "${E_FLOW:-}" ]]; then
+      info "Encryption flow：${E_FLOW}（客户端必须一致）"
+    else
+      info "Encryption flow：未开启（客户端不要带 flow 字段）"
+    fi
+  fi
   info "请在防火墙/安全组放行 TCP 端口：${C_BOLD}${ports[*]}${C_RESET}"
   info "客户端 YAML：${CLIENT_YAML#"${ROOT}"}（权限 600）；链接：${LINKS_FILE#"${ROOT}"}"
   info "以上仅含客户端所需的公开参数，服务端私钥只保存在 ${XRAY_CONFIG#"${ROOT}"}（640 root:xray）"
@@ -1179,8 +1240,8 @@ print_client_info() {
   if [[ "${DO_ENC}" -eq 1 || -n "${R_ENC:-}" ]]; then
     info "VLESS Encryption 0-RTT：服务端重启后客户端缓存的 ticket 失效，首个连接可能失败，随后自动恢复"
   fi
-  if [[ -n "${R_ENC:-}" || ( "${DO_ENC}" -eq 1 && ( ! "${E_DEC:-${OLD_E_DEC:-}}" =~ ${ENC_DEC_RE} || "${E_FLOW:-}" != "${VISION_FLOW}" ) ) ]]; then
-    warn "当前为旧版（<1.2.0）配置，建议运行 reconfigure 升级（Encryption 改为单个 ML-KEM-768 + Vision；REALITY 不叠加 Encryption），之后客户端需要更新"
+  if [[ -n "${R_ENC:-}" || ( "${DO_ENC}" -eq 1 && ! "${E_DEC:-${OLD_E_DEC:-}}" =~ ${ENC_DEC_RE} ) ]]; then
+    warn "当前为旧版（<1.2.0）配置，建议运行 reconfigure 升级（Encryption 改为单个 ML-KEM-768，默认加上 Vision，可用 ENC_FLOW=none 关闭；REALITY 不叠加 Encryption），之后客户端需要更新"
   fi
 }
 
